@@ -1,5 +1,10 @@
 # Notidian
 
+![Top Language](https://img.shields.io/github/languages/top/Kai-Suger/Notidian?color=3b82f6)
+![Language Count](https://img.shields.io/github/languages/count/Kai-Suger/Notidian?color=64748b)
+![Version](https://img.shields.io/badge/version-0.0.1-3b82f6)
+![License](https://img.shields.io/github/license/Kai-Suger/Notidian?color=22c55e)
+
 > Turn videos (YouTube, Bilibili) and articles into structured notes for Obsidian and Notion—with URL reading, transcripts, bilingual translation, AI overviews, and explanations. One-click sync. Bring your own keys.
 >
 > 将视频（YouTube、哔哩哔哩）与文章转化为适用于 Obsidian 和 Notion 的结构化笔记——支持链接直读、字幕提取、双语翻译、AI 概览与解析。一键同步，自带 API Key。

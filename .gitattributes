@@ -1,0 +1,9 @@
+# Mark built Chrome extension runtime files at repo root as generated
+# so GitHub Linguist calculates language stats from actual source code only.
+background.js linguist-generated=true
+chunks/** linguist-generated=true
+assets/** linguist-generated=true
+content-scripts/** linguist-generated=true
+options.html linguist-generated=true
+reader.html linguist-generated=true
+sidepanel.html linguist-generated=true

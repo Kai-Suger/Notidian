@@ -1,0 +1,67 @@
+.notidian-suggestion .notidian-meta {
+  margin: 2px 0 6px;
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+}
+
+.notidian-suggestion .notidian-warning {
+  padding: 8px 10px;
+  margin-block: 8px;
+  border-radius: var(--radius-s);
+  background: var(--background-modifier-error-hover);
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+}
+
+.notidian-suggestion .notidian-excerpt-controls {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.notidian-suggestion .notidian-excerpt-list {
+  max-height: 28vh;
+  overflow: auto;
+  padding: 6px 8px;
+  margin-bottom: 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  background: var(--background-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.notidian-suggestion .notidian-excerpt-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: var(--font-ui-small);
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.notidian-suggestion .notidian-preview-editor {
+  width: 100%;
+  min-height: 150px;
+  padding: var(--size-4-3);
+  margin-block: var(--size-4-2);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  background: var(--background-secondary);
+  color: var(--text-normal);
+  font-family: inherit;
+  font-size: var(--font-text-size);
+  line-height: 1.6;
+  resize: vertical;
+}
+
+.notidian-suggestion .notidian-citations {
+  color: var(--text-muted);
+  padding-inline-start: var(--size-4-6);
+  margin-top: 4px;
+}
+
+.notidian-suggestion .notidian-status {
+  color: var(--text-error);
+}

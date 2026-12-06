@@ -1,0 +1,30 @@
+{
+  "name": "notidian",
+  "version": "0.0.1",
+  "description": "Turn videos (YouTube, Bilibili) and articles into structured notes for Obsidian and Notion—with URL reading, transcripts, bilingual translation, AI overviews, and explanations. One-click sync. Bring your own keys.",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "npm run build:chrome && npm run build:obsidian",
+    "build:chrome": "npm run build -w @notidian/chrome && node scripts/sync-chrome-root.mjs",
+    "build:obsidian": "npm run build -w @notidian/obsidian",
+    "zip:chrome": "npm run zip -w @notidian/chrome",
+    "check": "npm run check --workspaces && npm test",
+    "test": "vitest run",
+    "package": "npm run zip:chrome && npm run build:obsidian && node scripts/distribute.mjs",
+    "prepare:obsidian-test": "npm run build:obsidian && node scripts/prepare-obsidian-test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "~5.9.3",
+    "vitest": "^4.0.0"
+  }
+}

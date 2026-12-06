@@ -1,0 +1,9 @@
+{
+  "id": "notidian",
+  "name": "Notidian",
+  "version": "0.0.1",
+  "minAppVersion": "1.11.4",
+  "description": "Organize video and article notes with source citations and review suggestions before saving changes.",
+  "author": "Notidian contributors",
+  "isDesktopOnly": false
+}

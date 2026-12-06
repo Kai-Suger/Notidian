@@ -15,6 +15,7 @@ import { askWorker } from "../adapters/messages";
 import type { AiTask, ExplanationDetail } from "../adapters/ai";
 import type { FrameCaptureReply, PlayerCommand, Playing } from "../adapters/messages";
 import { fetchArticle } from "../adapters/sources";
+import { isAllowedYouTubeCapture, isChineseLangCode } from "../adapters/youtube-lang";
 import {
   READER_THEMES,
   getRecord,
@@ -180,7 +181,8 @@ export function useNotebook(surface: "sidepanel" | "reader") {
     const item = capture.value;
     if (!reader || !item) return "";
     if (item.source.kind === "youtube") {
-      return "https://api.bilibili.com/x/web-interface/nav?notidian=1&video=" + item.source.videoId;
+      const ccLang = isChineseLangCode(item.language) ? "zh-Hans" : "en";
+      return "https://api.bilibili.com/x/web-interface/nav?notidian=1&video=" + item.source.videoId + "&cc_lang_pref=" + ccLang;
     }
     if (item.source.kind === "bilibili" && item.playerCid) {
       return (
@@ -394,7 +396,7 @@ export function useNotebook(surface: "sidepanel" | "reader") {
       if (sequence !== loadSequence) return;
       const saved = await getRecord(source.id).catch(() => undefined);
       if (sequence !== loadSequence) return;
-      if (saved) {
+      if (saved && isAllowedYouTubeCapture(saved.capture)) {
         record.value = saved;
         setProperties(saved);
         displayMode.value = saved.view?.mode ?? "original";

@@ -10,16 +10,15 @@ import {
 } from "@notidian/core";
 import type { Capture, RawCaptionEntry, Segment, Source } from "@notidian/core";
 import { deleteJob, readJob, saveJob } from "./storage";
-
-interface YouTubePlayerSnapshot {
-  langs: string[];
-  original: string;
-  title?: string;
-  author?: string;
-  description?: string;
-  durationMs?: number;
-  publishedAt?: string;
-}
+import {
+  isAllowedYouTubeLangCode,
+  isChineseLangCode,
+  pickBestLangFromList,
+  pickBestTrackLang,
+  resolveYouTubeTargetLanguage,
+  validateYouTubeTranscript,
+} from "./youtube-lang";
+import type { AllowedYouTubeLang, YouTubePlayerSnapshot, YouTubeTrackMeta } from "./youtube-lang";
 
 export interface PageInfo {
   title?: string;
@@ -28,11 +27,15 @@ export interface PageInfo {
   refresh?: boolean;
 }
 
+export interface VideoCaptureOptions {
+  translateToEnglish?: (title: string, rows: Segment[]) => Promise<Segment[]>;
+}
+
 export type CaptureResult = { capture: Capture } | { pending: true };
 
 const requestLimit = () => AbortSignal.timeout(22_000);
 const clean = (text: string) => text.replace(/\s+/gu, " ").trim();
-const primary = (lang: string) => lang.toLowerCase().replace(/^ai-/u, "").split(/[-_]/u)[0] ?? "";
+const NO_ALLOWED_YT_CAPTIONS_ERROR = "该视频暂无英文或中文字幕，请在设置中配置 AI 模型以自动转为英文字幕";
 
 async function findYouTubeTabId(videoId: string, preferredTabId?: number): Promise<number | undefined> {
   if (preferredTabId !== undefined) return preferredTabId;
@@ -66,7 +69,16 @@ async function readYouTubePlayerSnapshot(
       world: "MAIN",
       args: [source.videoId],
       func: (videoId) => {
-        type Track = { languageCode?: string; kind?: string; vssId?: string };
+        type Track = {
+          languageCode?: string;
+          kind?: string;
+          vssId?: string;
+          baseUrl?: string;
+          isTranslatable?: boolean;
+        };
+        type AdaptiveFormat = {
+          audioTrack?: { id?: string; displayName?: string; audioIsDefault?: boolean };
+        };
         type Player = {
           videoDetails?: {
             videoId?: string;
@@ -81,6 +93,9 @@ async function readYouTubePlayerSnapshot(
               uploadDate?: string;
             };
           };
+          streamingData?: {
+            adaptiveFormats?: AdaptiveFormat[];
+          };
           captions?: { playerCaptionsTracklistRenderer?: { captionTracks?: Track[] } };
         };
         const node = document.getElementById("movie_player") as (HTMLElement & { getPlayerResponse?: () => Player }) | null;
@@ -94,16 +109,33 @@ async function readYouTubePlayerSnapshot(
           live = (window as Window & { ytInitialPlayerResponse?: Player }).ytInitialPlayerResponse;
         }
         if (live?.videoDetails?.videoId !== videoId) return null;
-        const tracks = live?.captions?.playerCaptionsTracklistRenderer?.captionTracks ?? [];
-        const spoken = tracks.find((track) => track.kind === "asr" || track.vssId?.startsWith("a.")) ?? tracks[0];
+        const rawTracks = live?.captions?.playerCaptionsTracklistRenderer?.captionTracks ?? [];
+        const tracks = rawTracks
+          .filter((track): track is Track & { languageCode: string } => typeof track?.languageCode === "string" && track.languageCode.trim().length > 0)
+          .map((track) => ({
+            languageCode: track.languageCode.trim(),
+            ...(track.kind && { kind: track.kind }),
+            ...(track.vssId && { vssId: track.vssId }),
+            ...(track.baseUrl && { baseUrl: track.baseUrl }),
+            ...(typeof track.isTranslatable === "boolean" && { isTranslatable: track.isTranslatable }),
+          }));
+        const asrTrack = tracks.find((track) => track.kind === "asr" || track.vssId?.startsWith("a."));
+        const formats = live?.streamingData?.adaptiveFormats ?? [];
+        const defaultAudio =
+          formats.find((fmt) => fmt.audioTrack?.audioIsDefault && typeof fmt.audioTrack.id === "string") ??
+          formats.find((fmt) => typeof fmt.audioTrack?.id === "string");
+        const audioLangRaw = defaultAudio?.audioTrack?.id?.split(".")[0]?.trim() ?? "";
         const lengthSec = Number(live.videoDetails.lengthSeconds);
         const publishedRaw =
           live.microformat?.playerMicroformatRenderer?.publishDate ||
           live.microformat?.playerMicroformatRenderer?.uploadDate ||
           "";
         return {
-          langs: tracks.map((track) => track.languageCode ?? "").filter(Boolean),
-          original: spoken?.languageCode ?? "",
+          langs: tracks.map((track) => track.languageCode),
+          tracks,
+          asrLang: asrTrack?.languageCode ?? "",
+          audioLang: audioLangRaw,
+          original: asrTrack?.languageCode || audioLangRaw || "",
           title: live.videoDetails.title || undefined,
           author: live.videoDetails.author || undefined,
           description: live.videoDetails.shortDescription || undefined,
@@ -123,22 +155,36 @@ function buildYouTubeSegments(rawEntries: RawCaptionEntry[], langHint?: string):
   return isCjkLang ? groupBilibiliEntries(rawEntries) : groupTranscriptEntries(rawEntries);
 }
 
-async function youtubeMetadata(source: Source, page: PageInfo, snapshot: YouTubePlayerSnapshot | null) {
-  let title = snapshot?.title || page.title || "";
-  let author = snapshot?.author || page.author || "";
+async function fetchYouTubeOembed(source: Source): Promise<{ title?: string; author?: string } | null> {
+  try {
+    const endpoint = new URL("https://www.youtube.com/oembed");
+    endpoint.searchParams.set("url", source.url);
+    endpoint.searchParams.set("format", "json");
+    const response = await fetch(endpoint, { signal: requestLimit() });
+    if (!response.ok) return null;
+    const data = (await response.json()) as { title?: string; author_name?: string };
+    return {
+      title: data.title || undefined,
+      author: data.author_name || undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function youtubeMetadata(
+  source: Source,
+  page: PageInfo,
+  snapshot: YouTubePlayerSnapshot | null,
+  preloadedOembed?: { title?: string; author?: string } | null,
+) {
+  let title = snapshot?.title || page.title || preloadedOembed?.title || "";
+  let author = snapshot?.author || page.author || preloadedOembed?.author || "";
   if (!title || !author) {
-    try {
-      const endpoint = new URL("https://www.youtube.com/oembed");
-      endpoint.searchParams.set("url", source.url);
-      endpoint.searchParams.set("format", "json");
-      const response = await fetch(endpoint, { signal: requestLimit() });
-      if (response.ok) {
-        const data = (await response.json()) as { title?: string; author_name?: string };
-        title = title || data.title || "";
-        author = author || data.author_name || "";
-      }
-    } catch {
-      /* Captions can still be read when video metadata is unavailable. */
+    const data = preloadedOembed === undefined ? await fetchYouTubeOembed(source) : preloadedOembed;
+    if (data) {
+      title = title || data.title || "";
+      author = author || data.author || "";
     }
   }
   return {
@@ -148,6 +194,106 @@ async function youtubeMetadata(source: Source, page: PageInfo, snapshot: YouTube
     ...(snapshot?.durationMs && { durationMs: snapshot.durationMs }),
     ...(snapshot?.publishedAt && { publishedAt: snapshot.publishedAt }),
   };
+}
+
+function parseYouTubeJson3Events(payload: unknown): RawCaptionEntry[] {
+  const events = asRecord(payload).events;
+  if (!Array.isArray(events)) return [];
+  const entries: RawCaptionEntry[] = [];
+  for (const raw of events) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as { tStartMs?: unknown; dDurationMs?: unknown; segs?: unknown };
+    const startMs = Number(item.tStartMs);
+    if (!Number.isFinite(startMs) || !Array.isArray(item.segs)) continue;
+    const text = clean(
+      item.segs
+        .map((seg) => (seg && typeof seg === "object" && typeof (seg as { utf8?: unknown }).utf8 === "string" ? (seg as { utf8: string }).utf8 : ""))
+        .join(""),
+    );
+    if (!text) continue;
+    const durationMs = Number(item.dDurationMs);
+    entries.push({ text, startMs, durationMs: Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0 });
+  }
+  return entries;
+}
+
+async function fetchYouTubeAutoTranslatedEn(
+  videoId: string,
+  tracks: readonly YouTubeTrackMeta[] | undefined,
+  preferredTabId?: number,
+): Promise<RawCaptionEntry[] | null> {
+  const candidate = tracks?.find((track) => track.baseUrl && track.isTranslatable !== false);
+  if (!candidate?.baseUrl) return null;
+  let timedTextUrl: URL;
+  try {
+    timedTextUrl = new URL(candidate.baseUrl);
+  } catch {
+    return null;
+  }
+  if (
+    timedTextUrl.protocol !== "https:" ||
+    (timedTextUrl.hostname !== "www.youtube.com" && timedTextUrl.hostname !== "youtube.com") ||
+    !timedTextUrl.pathname.startsWith("/api/timedtext")
+  ) {
+    return null;
+  }
+  timedTextUrl.searchParams.set("fmt", "json3");
+  timedTextUrl.searchParams.set("tlang", "en");
+  const targetHref = timedTextUrl.href;
+
+  let jsonPayload: unknown = null;
+  const tabId = await findYouTubeTabId(videoId, preferredTabId);
+  if (tabId !== undefined) {
+    try {
+      const [injection] = await chrome.scripting.executeScript({
+        target: { tabId },
+        world: "MAIN",
+        args: [targetHref],
+        func: async (href: string) => {
+          try {
+            const res = await fetch(href, { credentials: "include" });
+            if (!res.ok) return null;
+            return await res.json();
+          } catch {
+            return null;
+          }
+        },
+      });
+      jsonPayload = injection?.result ?? null;
+    } catch {
+      jsonPayload = null;
+    }
+  }
+
+  if (!jsonPayload) {
+    try {
+      const res = await fetch(targetHref, { signal: requestLimit() });
+      if (res.ok) jsonPayload = await res.json();
+    } catch {
+      jsonPayload = null;
+    }
+  }
+
+  if (!jsonPayload) return null;
+  const entries = parseYouTubeJson3Events(jsonPayload);
+  return validateYouTubeTranscript("en", entries, "en").ok ? entries : null;
+}
+
+function extractSupadataEntries(result: Record<string, unknown>): RawCaptionEntry[] {
+  return Array.isArray(result.content)
+    ? result.content.flatMap((value): RawCaptionEntry[] => {
+        if (!value || typeof value.text !== "string") return [];
+        const offset = Number(value.offset);
+        if (!Number.isFinite(offset)) return [];
+        return [{ text: value.text, startMs: offset, durationMs: Number(value.duration) }];
+      })
+    : [];
+}
+
+function extractSupadataAvailableLangs(result: Record<string, unknown>): string[] {
+  return Array.isArray(result.availableLangs)
+    ? result.availableLangs.filter((lang): lang is string => typeof lang === "string" && lang.trim().length > 0)
+    : [];
 }
 
 async function readErrorMessage(response: Response): Promise<string> {
@@ -168,6 +314,7 @@ async function youtube(
   source: Extract<Source, { kind: "youtube" }>,
   key: string,
   page: PageInfo,
+  options?: VideoCaptureOptions,
 ): Promise<CaptureResult> {
   if (!key.trim()) throw new Error("请先在设置中填写 Supadata API Key");
   const headers = { "x-api-key": key.trim() };
@@ -175,18 +322,17 @@ async function youtube(
   if (page.refresh) {
     await deleteJob(source.id).catch(() => undefined);
   }
-  const job = page.refresh ? undefined : await readJob(source.id);
+  let job = page.refresh ? undefined : await readJob(source.id);
+  if (job?.language && !isAllowedYouTubeLangCode(job.language)) {
+    await deleteJob(source.id).catch(() => undefined);
+    job = undefined;
+  }
   const hasJob = Boolean(job && Date.now() - job.updatedAt < 15 * 60_000);
-  const snapshot = hasJob ? null : await readYouTubePlayerSnapshot(source, page.tabId);
-  const hasHint = Boolean(snapshot && snapshot.langs.length > 0);
-  const original = hasJob ? (job?.original ?? "") : hasHint ? snapshot!.original : "";
-  const preferred = hasJob
-    ? (job?.language ?? "")
-    : hasHint
-      ? original || (snapshot!.langs.find((lang) => primary(lang) === "en") ?? snapshot!.langs[0] ?? "")
-      : "";
+  const snapshot = await readYouTubePlayerSnapshot(source, page.tabId);
+  const oembedMeta = snapshot ? undefined : await fetchYouTubeOembed(source);
+  const { target, narrationCertain } = resolveYouTubeTargetLanguage(snapshot, oembedMeta?.title || page.title);
 
-  async function fetchTranscript(language?: string) {
+  async function fetchTranscript(language?: string, allowSaveJob = true) {
     const endpoint = new URL("https://api.supadata.ai/v1/transcript");
     endpoint.searchParams.set("url", source.url);
     endpoint.searchParams.set("text", "false");
@@ -194,8 +340,7 @@ async function youtube(
     if (language) endpoint.searchParams.set("lang", language);
     const response = await fetch(endpoint, { headers, signal: requestLimit() });
     if (response.status === 206 || response.status === 404) {
-      if (language) return null;
-      throw new Error("没有可用的原生字幕");
+      return null;
     }
     if (response.status === 401 || response.status === 403) {
       const detail = await readErrorMessage(response);
@@ -211,14 +356,66 @@ async function youtube(
     }
     const body = asRecord(await response.json());
     if (response.status === 202) {
+      if (!allowSaveJob) return null;
       if (typeof body.jobId !== "string") throw new Error("Supadata 未返回字幕任务编号");
-      await saveJob({ id: source.id, providerId: body.jobId, updatedAt: Date.now(), language, original: primary(original) });
+      await saveJob({
+        id: source.id,
+        providerId: body.jobId,
+        updatedAt: Date.now(),
+        language: language && isAllowedYouTubeLangCode(language) ? language : target,
+        original: target,
+      });
       return { __pending: true } as Record<string, unknown>;
     }
     return body;
   }
 
-  let result: Record<string, unknown> | null;
+  const triedLangs = new Set<string>();
+  const discoveredLangs = new Set<string>(snapshot?.langs ?? []);
+  const state: {
+    accepted: { entries: RawCaptionEntry[]; lang: AllowedYouTubeLang } | null;
+    foreignFallback: { entries: RawCaptionEntry[]; lang: string } | null;
+  } = {
+    accepted: null,
+    foreignFallback: null,
+  };
+
+  const inspectResult = (
+    body: Record<string, unknown> | null,
+    expectedTarget: AllowedYouTubeLang,
+  ): { entries: RawCaptionEntry[]; lang: AllowedYouTubeLang } | null => {
+    if (!body || body.__pending === true) return null;
+    for (const langCode of extractSupadataAvailableLangs(body)) {
+      discoveredLangs.add(langCode);
+    }
+    const entries = extractSupadataEntries(body);
+    const resLang = typeof body.lang === "string" ? body.lang : "";
+    const check = validateYouTubeTranscript(resLang, entries, expectedTarget);
+    if (check.ok) return { entries, lang: check.lang };
+    if (entries.length > 0 && !state.foreignFallback) {
+      state.foreignFallback = { entries, lang: resLang };
+    }
+    return null;
+  };
+
+  const tryLang = async (
+    langCode: string | undefined,
+    expectedTarget: AllowedYouTubeLang,
+    allowSaveJob = true,
+  ): Promise<"pending" | "accepted" | "miss"> => {
+    const keyName = (langCode ?? "").trim().toLowerCase();
+    if (triedLangs.has(keyName)) return "miss";
+    triedLangs.add(keyName);
+    const body = await fetchTranscript(langCode, allowSaveJob);
+    if (body?.__pending === true) return "pending";
+    const hit = inspectResult(body, expectedTarget);
+    if (hit) {
+      state.accepted = hit;
+      return "accepted";
+    }
+    return "miss";
+  };
+
   if (hasJob && job) {
     const response = await fetch(
       "https://api.supadata.ai/v1/transcript/" + encodeURIComponent(job.providerId),
@@ -231,60 +428,132 @@ async function youtube(
       const detail = await readErrorMessage(response);
       throw new Error("字幕任务查询失败（HTTP " + response.status + "）" + (detail ? "：" + detail : ""));
     }
-    result = asRecord(await response.json());
+    const result = asRecord(await response.json());
     if (result.status === "failed") {
       await deleteJob(source.id);
       throw new Error("字幕任务失败");
     }
     if (result.status !== "completed") return { pending: true };
     await deleteJob(source.id);
+    if (job.language) triedLangs.add(job.language.trim().toLowerCase());
+    state.accepted = inspectResult(result, target);
+  }
+
+  // 1. Try best exact language for the video's narration target ("zh" for Chinese narration, "en" otherwise)
+  if (!state.accepted) {
+    const exactSnapshotLang = pickBestTrackLang(snapshot?.tracks, target);
+    const firstCandidates =
+      target === "zh"
+        ? [exactSnapshotLang, "zh-Hans", "zh-CN", "zh", "zh-Hant", "zh-TW"].filter((v): v is string => Boolean(v))
+        : [exactSnapshotLang, "en"].filter((v): v is string => Boolean(v));
+
+    for (const candidate of firstCandidates) {
+      const outcome = await tryLang(candidate, target, true);
+      if (outcome === "pending") return { pending: true };
+      if (outcome === "accepted") break;
+      // If Supadata returned availableLangs, immediately jump to the exact matching code instead of guessing
+      const discoveredExact = pickBestLangFromList([...discoveredLangs], target);
+      if (discoveredExact && !triedLangs.has(discoveredExact.trim().toLowerCase())) {
+        const discoveredOutcome = await tryLang(discoveredExact, target, true);
+        if (discoveredOutcome === "pending") return { pending: true };
+        if (discoveredOutcome === "accepted") break;
+      }
+      // If Supadata returned a response (meaning it told us availableLangs) and none match target, stop guessing variants
+      if (discoveredLangs.size > 0 && !pickBestLangFromList([...discoveredLangs], target)) {
+        break;
+      }
+    }
+  }
+
+  // 2. Cross-check the other allowed language ONLY when appropriate:
+  //    - If target was "zh" but no Chinese track exists, fall back to English (never a 3rd language)
+  //    - If target was "en" with uncertain narration (no open tab) and no English track exists, check Chinese
+  if (!state.accepted) {
+    if (target === "zh") {
+      const enCode = pickBestLangFromList([...discoveredLangs], "en") ?? "en";
+      const outcome = await tryLang(enCode, "en", true);
+      if (outcome === "pending") return { pending: true };
+    } else if (!narrationCertain && !pickBestLangFromList([...discoveredLangs], "en")) {
+      const zhCode = pickBestLangFromList([...discoveredLangs], "zh");
+      if (zhCode) {
+        const outcome = await tryLang(zhCode, "zh", true);
+        if (outcome === "pending") return { pending: true };
+      } else if (discoveredLangs.size === 0) {
+        for (const fallbackZh of ["zh-Hans", "zh-CN", "zh", "zh-Hant"]) {
+          const outcome = await tryLang(fallbackZh, "zh", false);
+          if (outcome === "accepted") break;
+          if (discoveredLangs.size > 0) break;
+        }
+      }
+    }
+  }
+
+  // 3. Fallback A: Official YouTube auto-translated English captions (tlang=en) when video only has foreign captions
+  if (!state.accepted) {
+    const ytTranslatedEn = await fetchYouTubeAutoTranslatedEn(source.videoId, snapshot?.tracks, page.tabId);
+    if (ytTranslatedEn?.length) {
+      state.accepted = { entries: ytTranslatedEn, lang: "en" };
+    }
+  }
+
+  const meta = await youtubeMetadata(source, page, snapshot, oembedMeta);
+  let finalSegments: Segment[] = [];
+  let finalLang: AllowedYouTubeLang = "en";
+
+  if (state.accepted) {
+    finalLang = state.accepted.lang;
+    finalSegments = buildYouTubeSegments(state.accepted.entries, finalLang);
   } else {
-    result = await fetchTranscript(preferred || undefined);
-    // If the exact language code (e.g. zh-Hant / zh-TW) wasn't matched by Supadata, retry without lang filter
-    if (result === null && preferred) {
-      result = await fetchTranscript(undefined);
+    // 4. Fallback B: Fetch raw foreign transcript purely in memory and translate to English via AI (NEVER display foreign text)
+    if (!state.foreignFallback) {
+      const rawBody = await fetchTranscript(undefined, false).catch(() => null);
+      if (rawBody && rawBody.__pending !== true) {
+        // Re-check in case default track was actually valid English/Chinese or revealed an available en/zh track
+        const directTarget = inspectResult(rawBody, target);
+        if (directTarget) {
+          state.accepted = directTarget;
+        } else {
+          const discoveredEn = pickBestLangFromList([...discoveredLangs], "en");
+          if (discoveredEn && !triedLangs.has(discoveredEn.trim().toLowerCase())) {
+            await tryLang(discoveredEn, "en", false);
+          } else if (!narrationCertain) {
+            const discoveredZh = pickBestLangFromList([...discoveredLangs], "zh");
+            if (discoveredZh && !triedLangs.has(discoveredZh.trim().toLowerCase())) {
+              await tryLang(discoveredZh, "zh", false);
+            }
+          }
+        }
+      }
+    }
+
+    if (state.accepted) {
+      finalLang = state.accepted.lang;
+      finalSegments = buildYouTubeSegments(state.accepted.entries, finalLang);
+    } else if (state.foreignFallback && options?.translateToEnglish) {
+      const rawSegments = buildYouTubeSegments(state.foreignFallback.entries, state.foreignFallback.lang);
+      if (rawSegments.length) {
+        const translated = await options.translateToEnglish(meta.title, rawSegments).catch(() => []);
+        if (translated.length && validateYouTubeTranscript("en", translated, "en").ok) {
+          finalLang = "en";
+          finalSegments = translated;
+        }
+      }
     }
   }
-  if (!result || result.__pending === true) return { pending: true };
 
-  const actual = () => primary(typeof result?.lang === "string" ? result.lang : "");
-  const findExactLang = (targetPrimary: string) =>
-    Array.isArray(result?.availableLangs)
-      ? result.availableLangs.find((lang): lang is string => typeof lang === "string" && primary(lang) === targetPrimary)
-      : undefined;
-
-  const preferredPrimary = primary(preferred);
-  if (preferredPrimary && actual() !== preferredPrimary) {
-    const exactPreferred = findExactLang(preferredPrimary);
-    if (!hasJob && exactPreferred && exactPreferred !== preferred) {
-      const retry = await fetchTranscript(exactPreferred).catch(() => null);
-      if (retry && retry.__pending !== true) result = retry;
-    }
+  // Final hard guard: strictly forbid any non-English, non-Chinese YouTube captions from ever being returned
+  if (!finalSegments.length || !validateYouTubeTranscript(finalLang, finalSegments, finalLang).ok) {
+    throw new Error(state.foreignFallback ? NO_ALLOWED_YT_CAPTIONS_ERROR : "没有可用的原生字幕");
   }
 
-  const rawEntries: RawCaptionEntry[] = Array.isArray(result.content)
-    ? result.content.flatMap((value): RawCaptionEntry[] => {
-        if (!value || typeof value.text !== "string") return [];
-        const offset = Number(value.offset);
-        if (!Number.isFinite(offset)) return [];
-        return [{ text: value.text, startMs: offset, durationMs: Number(value.duration) }];
-      })
-    : [];
-
-  const lang = typeof result.lang === "string" ? result.lang : languageFor(rawEntries[0]?.text ?? "");
-  const segments = buildYouTubeSegments(rawEntries, lang);
-  if (!segments.length) throw new Error("字幕内容为空");
-
-  const finalSnapshot = snapshot ?? (await readYouTubePlayerSnapshot(source, page.tabId));
-  const meta = await youtubeMetadata(source, page, finalSnapshot);
-  const lastEnd = segments.at(-1)?.endMs ?? segments.at(-1)?.startMs;
+  const lastEnd = finalSegments.at(-1)?.endMs ?? finalSegments.at(-1)?.startMs;
   return {
     capture: {
       source,
       ...meta,
       durationMs: meta.durationMs ?? lastEnd,
-      segments,
-      language: lang,
+      segments: finalSegments,
+      language: isChineseLangCode(finalLang) ? "zh" : "en",
     },
   };
 }
@@ -440,8 +709,13 @@ async function bilibili(source: Extract<Source, { kind: "bilibili" }>): Promise<
   };
 }
 
-export function fetchVideoCapture(source: Exclude<Source, { kind: "wechat" }>, key: string, page: PageInfo) {
-  return source.kind === "youtube" ? youtube(source, key, page) : bilibili(source);
+export function fetchVideoCapture(
+  source: Exclude<Source, { kind: "wechat" }>,
+  key: string,
+  page: PageInfo,
+  options?: VideoCaptureOptions,
+) {
+  return source.kind === "youtube" ? youtube(source, key, page, options) : bilibili(source);
 }
 
 function decodeHtmlEntities(input: string): string {

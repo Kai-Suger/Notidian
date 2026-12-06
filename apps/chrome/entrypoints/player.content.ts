@@ -154,8 +154,62 @@ export default defineContentScript({
       return { error: "视频画面尚未加载完成，请稍后重试" };
     }
 
+    let panelActive = false;
+    let appliedLayoutKey = "";
+    let layoutResizeTimer: ReturnType<typeof setTimeout> | undefined;
+
+    function resolveVideoSite(explicitKind?: "youtube" | "bilibili" | "wechat"): "youtube" | "bilibili" | null {
+      const kind = explicitKind ?? parseSource(getUrl())?.kind;
+      if (kind === "youtube") {
+        return location.pathname.startsWith("/shorts/") ? null : "youtube";
+      }
+      if (kind === "bilibili") return "bilibili";
+      if (
+        location.hostname === "www.bilibili.com" &&
+        (location.pathname.startsWith("/video/") || location.pathname.startsWith("/list/"))
+      ) {
+        return "bilibili";
+      }
+      return null;
+    }
+
+    function applyPanelLayout(explicitKind?: "youtube" | "bilibili" | "wechat") {
+      const site = panelActive ? resolveVideoSite(explicitKind) : null;
+      const rootEl = document.documentElement;
+      const nextKey = site ? `active:${site}` : "inactive";
+      rootEl.classList.toggle("notidian-panel-active", site !== null);
+      rootEl.classList.toggle("notidian-site-youtube", site === "youtube");
+      rootEl.classList.toggle("notidian-site-bilibili", site === "bilibili");
+
+      if (nextKey !== appliedLayoutKey) {
+        appliedLayoutKey = nextKey;
+        const kickResize = () => window.dispatchEvent(new Event("resize"));
+        requestAnimationFrame(kickResize);
+        clearTimeout(layoutResizeTimer);
+        layoutResizeTimer = setTimeout(kickResize, 180);
+      }
+    }
+
+    function syncInitialPanelState() {
+      void chrome.runtime
+        .sendMessage({ kind: "get-panel-state" })
+        .then((reply: { active?: boolean } | undefined) => {
+          if (typeof reply?.active === "boolean") {
+            panelActive = reply.active;
+            applyPanelLayout();
+          }
+        })
+        .catch(() => undefined);
+    }
+
     chrome.runtime.onMessage.addListener(function onMessage(message: PlayerCommand, sender, reply) {
       if (sender.id !== chrome.runtime.id || !message || typeof message !== "object") return;
+      if (message.kind === "panel-state") {
+        panelActive = Boolean(message.active);
+        applyPanelLayout();
+        reply(true);
+        return;
+      }
       if (message.kind === "chapters-updated") {
         chapterBar.applyUpdate(message);
         reply(true);
@@ -500,6 +554,7 @@ export default defineContentScript({
       const url = getUrl();
       const parsed = parseSource(url);
       const kind = parsed?.kind;
+      applyPanelLayout(kind);
       if (!kind || !parsed) {
         button.remove();
         notePill.remove();
@@ -549,11 +604,14 @@ export default defineContentScript({
       notePill.remove();
       activeComposer?.remove();
       chapterBar.unmount();
+      applyPanelLayout();
+      syncInitialPanelState();
       scheduleReconcile();
     });
     context.addEventListener(window, "yt-page-data-updated", scheduleReconcile);
     context.addEventListener(window, "popstate", scheduleReconcile);
 
+    syncInitialPanelState();
     reconcile();
     context.setInterval(reconcile, 1_200);
 
@@ -579,8 +637,10 @@ export default defineContentScript({
     context.onInvalidated(() => {
       observer.disconnect();
       clearTimeout(reconcileTimer);
+      clearTimeout(layoutResizeTimer);
       clearTimeout(notePillResetTimer);
       clearTimeout(toastTimer);
+      document.documentElement.classList.remove("notidian-panel-active", "notidian-site-youtube", "notidian-site-bilibili");
       chapterBar.unmount();
       button.remove();
       notePill.remove();

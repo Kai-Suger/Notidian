@@ -17,8 +17,10 @@ export default defineContentScript({
     const youtubeId = query.get("video");
     if (location.hostname === "api.bilibili.com" && youtubeId && /^[\w-]{11}$/u.test(youtubeId)) {
       const origin = "https://www.youtube-nocookie.com";
+      const ccLangRaw = query.get("cc_lang_pref");
+      const ccLang = ccLangRaw === "zh-Hans" ? "zh-Hans" : "en";
       const frame = document.createElement("iframe");
-      frame.src = origin + "/embed/" + youtubeId + "?enablejsapi=1&rel=0";
+      frame.src = origin + "/embed/" + youtubeId + "?enablejsapi=1&rel=0&cc_lang_pref=" + ccLang;
       frame.allow = "autoplay; fullscreen; encrypted-media; picture-in-picture";
       frame.allowFullscreen = true;
       frame.style.cssText = "display:block;border:0;width:100vw;height:100vh";

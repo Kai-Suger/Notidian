@@ -79,4 +79,5 @@ export type PlayerCommand =
   | { kind: "seek" | "rate"; value: number }
   | { kind: "paused"; value: boolean }
   | { kind: "capture-frame"; seekMs?: number }
-  | { kind: "chapters-updated"; sourceId: string; overview?: Overview; durationMs?: number; showBar?: boolean };
+  | { kind: "chapters-updated"; sourceId: string; overview?: Overview; durationMs?: number; showBar?: boolean }
+  | { kind: "panel-state"; active: boolean };

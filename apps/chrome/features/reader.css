@@ -487,40 +487,43 @@
   overflow: hidden;
 }
 
+.reader-chapters-loading {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .reader-chapters-empty {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
+  min-width: 0;
 }
 
 .reader-chapters-empty-hint {
   font-size: 12px;
   color: var(--reader-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.reader-chapters-gen-btn {
-  appearance: none;
-  border: none;
-  background: color-mix(in srgb, var(--reader-accent) 14%, transparent);
-  color: var(--reader-accent);
-  font-size: 12px;
-  font-weight: 600;
-  padding: 5px 11px;
+.reader-chapters-shimmer {
+  height: 6px;
   border-radius: 999px;
-  cursor: pointer;
-  flex: none;
-  transition: background 140ms ease, color 140ms ease;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--reader-accent) 18%, transparent),
+    color-mix(in srgb, var(--reader-accent) 72%, transparent),
+    color-mix(in srgb, var(--reader-accent) 18%, transparent)
+  );
+  background-size: 240% 100%;
+  animation: reader-chapters-pulse 1.5s linear infinite;
 }
 
-.reader-chapters-gen-btn:hover {
-  background: var(--reader-accent);
-  color: #fff;
-}
-
-.reader-chapters-gen-btn:disabled {
-  opacity: 0.6;
-  cursor: wait;
+@keyframes reader-chapters-pulse {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
 }
 
 .read-body {

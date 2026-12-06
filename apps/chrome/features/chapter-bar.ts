@@ -95,48 +95,6 @@ const CHAPTER_BAR_CSS = `
   flex: none;
 }
 
-.cb-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-}
-
-.cb-btn {
-  appearance: none;
-  border: none;
-  background: var(--cb-btn-bg);
-  color: var(--cb-muted);
-  font-size: 11.5px;
-  font-weight: 500;
-  line-height: 1;
-  padding: 5px 9px;
-  border-radius: 999px;
-  cursor: pointer;
-  transition: background 140ms ease, color 140ms ease;
-}
-
-.cb-btn:hover {
-  background: var(--cb-btn-hover);
-  color: var(--cb-text);
-}
-
-.cb-btn.primary {
-  background: var(--cb-accent-soft);
-  color: var(--cb-accent);
-  font-weight: 600;
-}
-
-.cb-btn.primary:hover {
-  background: var(--cb-accent);
-  color: #ffffff;
-}
-
-.cb-btn:disabled {
-  opacity: 0.6;
-  cursor: wait;
-}
-
 /* Fixed-height track container: zero layout shift on hover to prevent vertical jitter */
 .cb-track-wrap {
   position: relative;
@@ -407,11 +365,10 @@ export class VideoChapterBar {
   private overview: Overview | undefined;
   private storedDurationMs = 0;
   private showBar = true;
-  private autoGenerate = false;
+  private stateLoaded = false;
   private hasAi = false;
   private generating = false;
   private errorText = "";
-  private dismissedForSource = new Set<string>();
   private autoTriggeredForSource = new Set<string>();
   private collapsed = false;
 
@@ -527,13 +484,14 @@ export class VideoChapterBar {
       this.sourceId = sourceId;
       this.overview = undefined;
       this.storedDurationMs = 0;
+      this.stateLoaded = false;
       this.generating = false;
       this.errorText = "";
       this.hideTooltip();
       void this.fetchState(url, sourceId);
     }
 
-    if (!this.showBar || this.dismissedForSource.has(sourceId)) {
+    if (!this.showBar) {
       this.hideTooltip();
       this.host.remove();
       return;
@@ -566,9 +524,9 @@ export class VideoChapterBar {
     if (!payload.sourceId || payload.sourceId !== this.sourceId) return;
     this.overview = payload.overview;
     if (payload.durationMs && payload.durationMs > 0) this.storedDurationMs = payload.durationMs;
+    this.stateLoaded = true;
     this.generating = false;
     this.errorText = "";
-    this.dismissedForSource.delete(payload.sourceId);
     this.render();
     this.syncPlayhead();
   }
@@ -581,8 +539,8 @@ export class VideoChapterBar {
       })) as { data?: VideoChaptersReply; error?: string } | undefined;
       if (this.sourceId !== expectedSourceId || !reply?.data) return;
       const data = reply.data;
+      this.stateLoaded = true;
       this.showBar = data.showBar;
-      this.autoGenerate = data.autoGenerate;
       this.hasAi = data.hasAi;
       this.overview = data.overview;
       this.generating = data.generating;
@@ -603,7 +561,6 @@ export class VideoChapterBar {
 
       if (
         !this.overview?.chapters?.length &&
-        this.autoGenerate &&
         this.hasAi &&
         !this.generating &&
         !this.autoTriggeredForSource.has(expectedSourceId)
@@ -783,53 +740,28 @@ export class VideoChapterBar {
     label.textContent = zh ? "章节概览" : "Chapter Timeline";
 
     const hint = document.createElement("span");
+    const waiting = !this.errorText && (!this.stateLoaded || this.generating || this.hasAi);
     if (this.errorText) {
       hint.className = "cb-error";
       hint.textContent = this.errorText;
     } else if (this.generating) {
       hint.className = "cb-empty-hint";
-      hint.textContent = zh ? "正在分析字幕并生成多色章节进度条…" : "Analyzing transcript and building chapter timeline…";
+      hint.textContent = zh ? "正在分析字幕并自动生成章节进度条…" : "Analyzing transcript and building chapter timeline…";
+    } else if (waiting) {
+      hint.className = "cb-empty-hint";
+      hint.textContent = zh ? "正在载入章节进度条…" : "Loading chapter timeline…";
     } else {
       hint.className = "cb-empty-hint";
       hint.textContent = zh
-        ? "生成后可在视频下方按色块预览章节内容并点击跳转"
-        : "Generate colored chapter segments below the video with hover summaries";
+        ? "配置 AI 模型后将自动载入章节进度条"
+        : "Configure an AI model in Settings to auto-load chapters";
     }
 
     left.append(spark, label, hint);
-
-    const actions = document.createElement("div");
-    actions.className = "cb-actions";
-
-    const genBtn = document.createElement("button");
-    genBtn.type = "button";
-    genBtn.className = "cb-btn primary";
-    genBtn.disabled = this.generating;
-    genBtn.textContent = this.generating
-      ? zh ? "生成中…" : "Generating…"
-      : this.errorText
-        ? zh ? "重试" : "Retry"
-        : zh ? "生成章节进度条" : "Generate Chapters";
-    genBtn.addEventListener("click", () => {
-      void this.triggerGenerate();
-    });
-
-    const hideBtn = document.createElement("button");
-    hideBtn.type = "button";
-    hideBtn.className = "cb-btn";
-    hideBtn.textContent = "×";
-    hideBtn.title = zh ? "本视频暂时隐藏" : "Hide for this video";
-    hideBtn.addEventListener("click", () => {
-      if (this.sourceId) this.dismissedForSource.add(this.sourceId);
-      this.hideTooltip();
-      this.host.remove();
-    });
-
-    actions.append(genBtn, hideBtn);
-    row.append(left, actions);
+    row.append(left);
     this.root.appendChild(row);
 
-    if (this.generating) {
+    if (waiting) {
       const shimmer = document.createElement("div");
       shimmer.className = "cb-shimmer";
       this.root.appendChild(shimmer);

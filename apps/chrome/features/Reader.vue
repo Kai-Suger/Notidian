@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { buildChapterTimeline, findActiveChapter, parseSource, summarizeOneSentence } from "@notidian/core";
 import type { ChapterSpan } from "@notidian/core";
 import { READER_THEMES } from "../adapters/storage";
@@ -10,6 +10,7 @@ import UiIcon from "./UiIcon.vue";
 const {
   record,
   preferences,
+  configStatus,
   capture,
   overview,
   urlInput,
@@ -111,6 +112,24 @@ const chapterSpans = computed(() =>
 );
 
 const activeChapter = computed(() => findActiveChapter(chapterSpans.value, timeMs.value));
+
+const autoChapterSources = new Set<string>();
+watch(
+  [
+    () => record.value?.id,
+    () => Boolean(embedUrl.value),
+    () => Boolean(overview.value?.chapters?.length),
+    () => preferences.value?.showVideoChapterBar !== false,
+    () => Boolean(configStatus.value?.hasAi),
+  ],
+  ([id, hasVideo, hasChapters, showBar, hasAi]) => {
+    if (!id || !hasVideo || hasChapters || !showBar || !hasAi || busy.value) return;
+    if (autoChapterSources.has(id)) return;
+    autoChapterSources.add(id);
+    void generateOverview();
+  },
+  { immediate: true },
+);
 
 const playheadPct = computed(() => {
   const total = chapterSpans.value.at(-1)?.endMs || chapterDurationMs.value || 1;
@@ -540,11 +559,19 @@ onUnmounted(() => {
                 </div>
               </div>
             </template>
-            <div v-else class="reader-chapters-empty">
-              <span class="reader-chapters-empty-hint">{{ t("生成多色章节概览进度条，悬停可预览每段摘要") }}</span>
-              <button class="reader-chapters-gen-btn" type="button" :disabled="!!busy" @click="generateOverview()">
-                {{ busy ? t("生成中…") : t("生成章节进度条") }}
-              </button>
+            <div v-else class="reader-chapters-loading">
+              <div class="reader-chapters-empty">
+                <span class="reader-chapters-dot" style="background-color: var(--reader-accent)"></span>
+                <span class="reader-chapters-title">{{ t("章节概览") }}</span>
+                <span class="reader-chapters-empty-hint">
+                  {{
+                    configStatus?.hasAi === false
+                      ? t("配置 AI 模型后将自动载入章节进度条")
+                      : t("正在载入章节进度条…")
+                  }}
+                </span>
+              </div>
+              <div v-if="configStatus?.hasAi !== false" class="reader-chapters-shimmer"></div>
             </div>
           </div>
         </div>

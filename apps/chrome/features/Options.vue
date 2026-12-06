@@ -670,19 +670,10 @@ async function importData(event: Event) {
             <div class="opt-row">
               <div class="opt-row-info">
                 <label>{{ t("在视频下方显示多色章节概览进度条") }}</label>
-                <p class="opt-row-desc">{{ t("在 B 站与 YouTube 播放器下方按章节展示多色时间轴，悬停可预览章节摘要并点击跳转。") }}</p>
+                <p class="opt-row-desc">{{ t("在 B 站与 YouTube 播放器下方自动生成并展示多色章节时间轴，悬停可预览章节摘要并点击跳转。") }}</p>
               </div>
               <div class="opt-row-control">
                 <label class="opt-switch"><input v-model="settings.showVideoChapterBar" type="checkbox"><span class="opt-switch-slider"></span></label>
-              </div>
-            </div>
-            <div class="opt-row">
-              <div class="opt-row-info">
-                <label>{{ t("打开视频时自动生成章节概览") }}</label>
-                <p class="opt-row-desc">{{ t("开启后访问新视频将自动拉取字幕并调用 AI 生成章节条（会消耗模型额度）；关闭则按需点击生成。") }}</p>
-              </div>
-              <div class="opt-row-control">
-                <label class="opt-switch"><input v-model="settings.autoGenerateChapters" type="checkbox" :disabled="!settings.showVideoChapterBar"><span class="opt-switch-slider"></span></label>
               </div>
             </div>
           </div>

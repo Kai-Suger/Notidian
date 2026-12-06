@@ -180,7 +180,7 @@ export const initialPreferences: Preferences = {
   alwaysShowHighlights: true,
   autoPolishChinese: true,
   showVideoChapterBar: true,
-  autoGenerateChapters: false,
+  autoGenerateChapters: true,
   targetLanguage: "auto",
   promptOverrides: {},
 };

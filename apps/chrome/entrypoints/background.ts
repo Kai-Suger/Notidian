@@ -4,6 +4,7 @@ import type { Overview, Segment } from "@notidian/core";
 import { runAi, sendNotion, testNotionConnection, testProviderConnection } from "../adapters/ai";
 import type { CaptureReply, DraftNoteReply, VideoChaptersReply, WorkerMessage } from "../adapters/messages";
 import { fetchVideoCapture } from "../adapters/sources";
+import { isAllowedYouTubeCapture } from "../adapters/youtube-lang";
 import {
   clearTranscriptCache,
   deleteTaskState,
@@ -19,6 +20,39 @@ const captionInFlight = new Map<string, Promise<CaptureReply>>();
 const chapterGenInFlight = new Map<string, Promise<VideoChaptersReply>>();
 const captureLifetime = 30 * 86_400_000;
 const aiControllers = new Map<string, AbortController>();
+const activeSidePanels = new Map<chrome.runtime.Port, number | undefined>();
+
+const VIDEO_TAB_URL_PATTERNS = [
+  "https://www.youtube.com/*",
+  "https://youtube.com/*",
+  "https://m.youtube.com/*",
+  "https://music.youtube.com/*",
+  "https://www.bilibili.com/video/*",
+  "https://www.bilibili.com/list/*",
+];
+
+function isPanelOpenInWindow(windowId?: number): boolean {
+  if (activeSidePanels.size === 0) return false;
+  if (windowId === undefined) return true;
+  for (const panelWindowId of activeSidePanels.values()) {
+    if (panelWindowId === undefined || panelWindowId === windowId) return true;
+  }
+  return false;
+}
+
+async function syncPanelStateToTabs(targetWindowId?: number) {
+  const tabs = await chrome.tabs
+    .query({
+      url: VIDEO_TAB_URL_PATTERNS,
+      ...(targetWindowId !== undefined && { windowId: targetWindowId }),
+    })
+    .catch(() => []);
+  for (const tab of tabs) {
+    if (tab.id === undefined) continue;
+    const active = isPanelOpenInWindow(tab.windowId);
+    void chrome.tabs.sendMessage(tab.id, { kind: "panel-state", active }).catch(() => undefined);
+  }
+}
 
 function hasConfiguredAi(prefs: Awaited<ReturnType<typeof readPreferences>>): boolean {
   const active = prefs.providers.find((p) => p.id === prefs.activeProvider) ?? prefs.providers[0];
@@ -85,13 +119,14 @@ async function getVideoChaptersForPage(url: string): Promise<VideoChaptersReply>
       generating: false,
     };
   }
-  const record = await getRecord(source.id);
+  const rawRecord = await getRecord(source.id);
+  const record = rawRecord && isAllowedYouTubeCapture(rawRecord.capture) ? rawRecord : undefined;
   return {
     sourceId: source.id,
     durationMs: record?.capture.durationMs,
     overview: record?.overview,
     showBar: prefs.showVideoChapterBar !== false,
-    autoGenerate: Boolean(prefs.autoGenerateChapters),
+    autoGenerate: prefs.showVideoChapterBar !== false,
     hasAi,
     generating: chapterGenInFlight.has(source.id),
     accent: prefs.accent,
@@ -110,6 +145,9 @@ async function generateVideoChaptersForPage(url: string, tabId?: number): Promis
     if (!hasAi) throw new Error("请先在设置中配置 AI 模型 API Key");
 
     let record = await getRecord(source.id);
+    if (record && !isAllowedYouTubeCapture(record.capture)) {
+      record = undefined;
+    }
     if (!record) {
       for (let attempt = 0; attempt < 30 && !record; attempt += 1) {
         const reply = await loadCapture({ kind: "capture", url: source.url, page: { tabId } });
@@ -160,7 +198,7 @@ async function generateVideoChaptersForPage(url: string, tabId?: number): Promis
       durationMs: record.capture.durationMs,
       overview: result,
       showBar: prefs.showVideoChapterBar !== false,
-      autoGenerate: Boolean(prefs.autoGenerateChapters),
+      autoGenerate: prefs.showVideoChapterBar !== false,
       hasAi: true,
       generating: false,
     };
@@ -216,10 +254,12 @@ async function loadCapture(message: Extract<WorkerMessage, { kind: "capture" }>)
     cached?.capture.source.kind === "bilibili" &&
     (cached.capture.segmentVersion ?? 0) < BILIBILI_SEGMENT_VERSION &&
     cached.annotations.length === 0;
+  const invalidYouTubeLanguage = Boolean(cached && !isAllowedYouTubeCapture(cached.capture));
   if (
     cached &&
     !message.page?.refresh &&
     !staleBilibiliSegmentation &&
+    !invalidYouTubeLanguage &&
     cached.updatedAt > 0 &&
     Date.now() - cached.updatedAt < captureLifetime
   ) {
@@ -230,7 +270,26 @@ async function loadCapture(message: Extract<WorkerMessage, { kind: "capture" }>)
 
   const work = (async (): Promise<CaptureReply> => {
     const settings = await readPreferences();
-    const result = await fetchVideoCapture(source, settings.supadataKey, message.page ?? {});
+    const translateToEnglish = hasConfiguredAi(settings)
+      ? async (title: string, rows: Segment[]): Promise<Segment[]> => {
+          const translatedMap = new Map<string, string>();
+          for (const batch of batchSegments(rows, 2_400, 12)) {
+            const output = await runAi({
+              task: "translate",
+              language: "en",
+              videoTitle: title,
+              rows: batch,
+            });
+            if (output.task !== "translate") continue;
+            for (const item of output.rows) {
+              if (item.text.trim()) translatedMap.set(item.id, item.text.trim());
+            }
+          }
+          if (translatedMap.size < Math.ceil(rows.length * 0.5)) return [];
+          return rows.map((row) => ({ ...row, text: translatedMap.get(row.id) ?? "" })).filter((row) => row.text.length > 0);
+        }
+      : undefined;
+    const result = await fetchVideoCapture(source, settings.supadataKey, message.page ?? {}, { translateToEnglish });
     return "pending" in result ? { pending: true } : { record: await saveCapture(result.capture) };
   })().finally(() => captionInFlight.delete(source.id));
   captionInFlight.set(source.id, work);
@@ -255,6 +314,9 @@ async function draftNoteAtTimestamp(url: string, rawTimeMs: number, tabId?: numb
   if (!source) throw new Error("无法识别当前页面来源");
   const timeMs = Math.max(0, Math.round(rawTimeMs - 3_000));
   let record = await getRecord(source.id);
+  if (record && !isAllowedYouTubeCapture(record.capture)) {
+    record = undefined;
+  }
   if (!record && source.kind !== "wechat") {
     const loaded = await loadCapture({ kind: "capture", url: source.url, page: { tabId } });
     if ("record" in loaded) record = loaded.record;
@@ -316,6 +378,9 @@ async function commitNoteFromPage(
   const source = parseSource(url);
   if (!source) throw new Error("无法识别当前页面来源");
   let record = await getRecord(source.id);
+  if (record && !isAllowedYouTubeCapture(record.capture)) {
+    record = undefined;
+  }
   if (!record && source.kind !== "wechat") {
     const loaded = await loadCapture({ kind: "capture", url: source.url, page: { tabId } });
     if ("record" in loaded) record = loaded.record;
@@ -345,10 +410,39 @@ export default defineBackground(() => {
   void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => undefined);
   void markInterruptedTasksOnStartup();
 
+  chrome.runtime.onConnect.addListener((port) => {
+    if (port.name !== "notidian-sidepanel" || port.sender?.id !== chrome.runtime.id) return;
+    activeSidePanels.set(port, undefined);
+    void syncPanelStateToTabs();
+
+    port.onMessage.addListener((msg: unknown) => {
+      if (
+        msg &&
+        typeof msg === "object" &&
+        "kind" in msg &&
+        msg.kind === "panel-window" &&
+        "windowId" in msg &&
+        typeof msg.windowId === "number"
+      ) {
+        activeSidePanels.set(port, msg.windowId);
+        void syncPanelStateToTabs();
+      }
+    });
+
+    port.onDisconnect.addListener(() => {
+      const prevWinId = activeSidePanels.get(port);
+      activeSidePanels.delete(port);
+      void syncPanelStateToTabs(prevWinId);
+    });
+  });
+
   chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     const url = changeInfo.url || (changeInfo.status === "loading" || changeInfo.status === "complete" ? tab.pendingUrl || tab.url : "");
     if (!url) return;
     void reconcilePanelForTab(tabId, url, tab.windowId);
+    if (changeInfo.status === "complete" || changeInfo.url) {
+      void chrome.tabs.sendMessage(tabId, { kind: "panel-state", active: isPanelOpenInWindow(tab.windowId) }).catch(() => undefined);
+    }
   });
 
   chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
@@ -356,6 +450,7 @@ export default defineBackground(() => {
       (tab) => reconcilePanelForTab(tabId, tab.url || tab.pendingUrl, windowId),
       () => undefined,
     );
+    void chrome.tabs.sendMessage(tabId, { kind: "panel-state", active: isPanelOpenInWindow(windowId) }).catch(() => undefined);
   });
 
   chrome.runtime.onInstalled.addListener((details) => {
@@ -371,6 +466,11 @@ export default defineBackground(() => {
     if (sender.id !== chrome.runtime.id || !raw || typeof raw !== "object" || !("kind" in raw)) return false;
 
     const kind = (raw as { kind: unknown }).kind;
+
+    if (sender.tab?.id !== undefined && sender.frameId === 0 && kind === "get-panel-state") {
+      reply({ active: isPanelOpenInWindow(sender.tab.windowId) });
+      return false;
+    }
 
     // Messages from content script on supported pages
     const pageUrlCandidate =
